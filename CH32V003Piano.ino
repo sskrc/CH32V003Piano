@@ -17,21 +17,29 @@
 
 // 実際の配線に合わせて変更してください (12鍵盤分: ド〜シ)
 // PC0はブザー、その他実在するピンを鍵盤に割り当て
-const int touchPins[12] = {PC1, PC2, PC3, PC4, PC5, PC6, PC7, PD2, PD3, PD4, PD6, PD0};
-const int buzzerPin = PC0;  
+const uint8_t touchPins[12] = {PC1, PC2, PC3, PC4, PC5, PC6, PC7, PD2, PD3, PD6, PD4, PD0};
+const uint8_t buzzerPin = PC0;  
 
-const long MAX_COUNT = 5000; 
+const uint16_t MAX_COUNT = 5000; 
 
-const int SAMPLE_SIZE = 15;
-long samples[12][SAMPLE_SIZE]; // 各ピンごとにサンプリングデータを保持
-int sampleIndex = 0;
-int activeNoteIndex = -1; // 現在鳴らしている音のインデックス (-1は無音)
+const uint8_t SAMPLE_SIZE = 15;
+uint16_t samples[12][SAMPLE_SIZE]; // 各ピンごとにサンプリングデータを保持 (RAM節約のためuint16_t)
+uint8_t sampleIndex = 0;
+int8_t activeNoteIndex = -1; // 現在鳴らしている音のインデックス (-1は無音)
 
-// 閾値も小数(float)ではなく整数(long)に変更します
-const long THRESHOLD = 8; 
+// 閾値も整数で保持
+const uint16_t THRESHOLD = 8; 
 
-// ド, ド#, レ, レ#, ミ, ファ, ファ#, ソ, ソ#, ラ, ラ#, シ
-const float scale[12]  = {264.252, 280.266, 296.330, 313.927, 333.728, 353.128, 372.888, 395.889, 418.110, 444.500, 471.052, 500.666};
+// ド, ド#, レ, レ#, ミ, ファ, ファ#, ソ, ソ#, ラ, ラ#, シ (A=440Hz 平均律, 周波数 x 100)
+const uint32_t scaleFreqX100[12] = {26163, 27718, 29366, 31113, 32963, 34923, 36999, 39200, 41530, 44000, 46616, 49388};
+
+// 起動時設定用変数 (デフォルト: 標準オクターブ 0, Duty比 50%, ポルタメント OFF)
+int8_t octaveShift = 0;
+uint8_t dutyNum = 1;
+uint8_t dutyDen = 2;
+bool portamentoEnabled = false;
+uint32_t currentFreqX100 = 0;
+const int32_t PORTAMENTO_DIV = 6; // 小さいほど速く目標音程に到達 (1/6 ≒ 16.7%ずつ接近)
 
 // タイマー1の初期化 (PC0をPWM出力として使用)
 void initTimer1PWM() {
@@ -77,17 +85,26 @@ void initTimer1PWM() {
   TIM1->CTLR1 |= TIM_CEN;
 }
 
-// 周波数を設定して音を鳴らす
-void playTone(float frequency) {
-  if (frequency < 1.0) {
+// 周波数を設定して音を鳴らす (freqX100: 周波数x100, resetCounter: 発音開始時のみカウンタをリセット)
+void playTone(uint32_t freqX100, bool resetCounter = true) {
+  if (freqX100 < 100) {
     stopTone();
     return;
   }
-  // 内部クロックを実測（24MHz想定）に合わせて調整 (46875 = 24000000 / 512)
-  uint16_t reload = (uint16_t)(46875.0 / frequency);
+  // 内部クロックを実測（24MHz想定）に合わせて調整 (PSC=512 -> 513分周: 24000000 / 513 * 100 ≒ 4678363)
+  uint32_t period = (4678363UL + (freqX100 / 2)) / freqX100;
+  uint16_t reload = (period > 3) ? (uint16_t)(period - 1) : 2;
+
+  uint16_t compare = (uint16_t)(((uint32_t)reload * dutyNum) / dutyDen);
+  if (compare == 0) compare = 1; // 高オクターブの12.5%時でも無音にならないよう下限を1にする
+
   TIM1->ATRLR = reload;
-  TIM1->CH3CVR = reload / 2; // デューティ比50%
-  TIM1->SWEVGR |= TIM_UG;    // 設定を更新
+  TIM1->CH3CVR = compare;
+  if (resetCounter) {
+    TIM1->SWEVGR |= TIM_UG; // 発音開始時は即時反映
+  } else if (TIM1->CNT >= reload) {
+    TIM1->CNT = 0;          // ポルタメント中の周期短縮による取りこぼし防止
+  }
 }
 
 // 音を止める
@@ -96,23 +113,68 @@ void stopTone() {
   TIM1->SWEVGR |= TIM_UG;
 }
 
+uint16_t readCapacitivePin(uint8_t pin);
+
+// 起動時の押下キーをスキャンしてオクターブ・Duty比・ポルタメントを設定
+void applyStartupConfig() {
+  for (uint8_t i = 0; i < SAMPLE_SIZE; i++) {
+    for (uint8_t p = 0; p < 12; p++) {
+      samples[p][i] = readCapacitivePin(touchPins[p]);
+    }
+    delay(1);
+  }
+
+  for (uint8_t p = 0; p < 12; p++) {
+    uint32_t sum = 0;
+    for (uint8_t i = 0; i < SAMPLE_SIZE; i++) {
+      sum += samples[p][i];
+    }
+    uint16_t average = (uint16_t)(sum / SAMPLE_SIZE);
+
+    if (average > THRESHOLD) {
+      switch (p) {
+        // 白鍵7個: オクターブ設定
+        case 0:  octaveShift = -3; break; // ド (-3 oct)
+        case 2:  octaveShift = -2; break; // レ (-2 oct)
+        case 4:  octaveShift = -1; break; // ミ (-1 oct)
+        case 5:  octaveShift =  0; break; // ファ (0 oct: 標準)
+        case 7:  octaveShift =  1; break; // ソ (+1 oct)
+        case 9:  octaveShift =  2; break; // ラ (+2 oct)
+        case 11: octaveShift =  3; break; // シ (+3 oct)
+
+        // 黒鍵4個: ファミコンと同じPWM Duty比設定
+        case 1: dutyNum = 1; dutyDen = 8; break; // ド# (12.5%)
+        case 3: dutyNum = 1; dutyDen = 4; break; // レ# (25%)
+        case 6: dutyNum = 1; dutyDen = 2; break; // ファ# (50%: 標準)
+        case 8: dutyNum = 3; dutyDen = 4; break; // ソ# (75%)
+
+        // 余りの黒鍵1個: ポルタメントモード
+        case 10: portamentoEnabled = true; break; // ラ# (ポルタメント ON)
+      }
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   
   // タイマーの初期化
   initTimer1PWM();
   
-  // サンプルの初期化
-  for (int p = 0; p < 12; p++) {
-    for (int i = 0; i < SAMPLE_SIZE; i++) {
-      samples[p][i] = 0;
-    }
-  }
+  // 起動時のキー状態を読み取り設定を反映
+  applyStartupConfig();
   
-  Serial.println("Start 12-Key Piano");
+  Serial.print("Start 12-Key Piano | Oct ");
+  Serial.print(octaveShift);
+  Serial.print(" | Duty ");
+  Serial.print(dutyNum);
+  Serial.print("/");
+  Serial.print(dutyDen);
+  Serial.print(" | Portamento ");
+  Serial.println(portamentoEnabled ? "ON" : "OFF");
 }
 
-long readCapacitivePin(int pin) {
+uint16_t readCapacitivePin(uint8_t pin) {
   pinMode(pin, OUTPUT);
   digitalWrite(pin, LOW);
   delayMicroseconds(50); 
@@ -122,7 +184,7 @@ long readCapacitivePin(int pin) {
   // ★ 修正箇所：内部プルダウンをやめて、外部の抵抗(1.02MΩ)に任せる
   pinMode(pin, INPUT); 
 
-  long cycles = 0;
+  uint16_t cycles = 0;
   while (digitalRead(pin) == HIGH && cycles < MAX_COUNT) {
     cycles++;
   }
@@ -130,18 +192,18 @@ long readCapacitivePin(int pin) {
 }
 
 void loop() {
-  int detectedNoteIndex = -1;
+  int8_t detectedNoteIndex = -1;
 
   // すべてのピンをスキャン
-  for (int p = 0; p < 12; p++) {
-    long rawValue = readCapacitivePin(touchPins[p]);
+  for (uint8_t p = 0; p < 12; p++) {
+    uint16_t rawValue = readCapacitivePin(touchPins[p]);
     samples[p][sampleIndex] = rawValue;
 
-    long sum = 0;
-    for (int i = 0; i < SAMPLE_SIZE; i++) {
+    uint32_t sum = 0;
+    for (uint8_t i = 0; i < SAMPLE_SIZE; i++) {
       sum += samples[p][i];
     }
-    long average = sum / SAMPLE_SIZE;
+    uint16_t average = (uint16_t)(sum / SAMPLE_SIZE);
 
     // 各鍵盤の平均値をシリアル出力 (カンマ区切り)
     Serial.print(average);
@@ -158,8 +220,38 @@ void loop() {
 
   // 発音制御
   if (detectedNoteIndex != -1) {
-    if (activeNoteIndex != detectedNoteIndex) {
-      playTone(scale[detectedNoteIndex]);
+    uint32_t targetFreqX100 = (octaveShift >= 0)
+      ? (scaleFreqX100[detectedNoteIndex] << octaveShift)
+      : (scaleFreqX100[detectedNoteIndex] >> (-octaveShift));
+
+    if (activeNoteIndex == -1) {
+      // 無音状態からの発音開始
+      currentFreqX100 = targetFreqX100;
+      playTone(currentFreqX100, true);
+      activeNoteIndex = detectedNoteIndex;
+      Serial.print("ON:");
+      Serial.println(activeNoteIndex);
+    } else if (portamentoEnabled) {
+      // ポルタメント有効時: 目標周波数へ滑らかに近づける
+      if (activeNoteIndex != detectedNoteIndex) {
+        activeNoteIndex = detectedNoteIndex;
+        Serial.print("ON:");
+        Serial.println(activeNoteIndex);
+      }
+      if (currentFreqX100 != targetFreqX100) {
+        int32_t diff = (int32_t)targetFreqX100 - (int32_t)currentFreqX100;
+        int32_t step = diff / PORTAMENTO_DIV;
+        if (step == 0) {
+          currentFreqX100 = targetFreqX100;
+        } else {
+          currentFreqX100 = (uint32_t)((int32_t)currentFreqX100 + step);
+        }
+        playTone(currentFreqX100, false);
+      }
+    } else if (activeNoteIndex != detectedNoteIndex) {
+      // 通常モード: 別の鍵盤に移ったら即座に音程を切り替え
+      currentFreqX100 = targetFreqX100;
+      playTone(currentFreqX100, true);
       activeNoteIndex = detectedNoteIndex;
       Serial.print("ON:");
       Serial.println(activeNoteIndex);
@@ -168,6 +260,7 @@ void loop() {
     if (activeNoteIndex != -1) {
       stopTone();
       activeNoteIndex = -1;
+      currentFreqX100 = 0;
       Serial.println("OFF");
     }
   }
